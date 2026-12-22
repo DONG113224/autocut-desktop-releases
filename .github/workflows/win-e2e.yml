@@ -13,8 +13,10 @@ on:
         description: '只跑這幾個（逗號分開，例如 U9,L-new）；空白＝全部'
         required: false
         default: ''
+# 草稿 release 只有「可寫」的權限看得到（12/22 試過 contents: read 會回 release not found），所以給 write。
+# token 只在「下載草稿」那一步用，跑測試的步驟拿不到；checkout 也不留 token。
 permissions:
-  contents: read
+  contents: write
 concurrency:
   group: win-e2e
   cancel-in-progress: false
