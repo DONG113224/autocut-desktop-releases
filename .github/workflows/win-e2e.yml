@@ -1,0 +1,96 @@
+# Windows 真機實測（公開倉庫，免費跑）。只能手動觸發；只放測試步驟，不放程式原始碼、金鑰。
+# 要測的新版安裝檔放在這個倉庫的「草稿 release」（不公開），用 GITHUB_TOKEN 下載；測完草稿刪掉或留著當草稿，絕不轉成公開版。
+# 日誌和附件是公開的：不印 token、不登入、不碰帳號資料；截圖只拍程式視窗。
+name: Windows 真機實測
+on:
+  workflow_dispatch:
+    inputs:
+      draft_tag:
+        description: '草稿 release 的標籤（裡面要有 autocut-setup-x.y.z.exe、.blockmap、latest.yml）'
+        required: true
+        default: 'e2e-1.0.12'
+      only:
+        description: '只跑這幾個（逗號分開，例如 U9,L-new）；空白＝全部'
+        required: false
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: win-e2e
+  cancel-in-progress: false
+jobs:
+  e2e:
+    if: github.repository == 'DONG113224/autocut-desktop-releases'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: U9-r1,  kind: U, from: '1.0.9',  group: U9 }
+          - { name: U9-r2,  kind: U, from: '1.0.9',  group: U9 }
+          - { name: U9-r3,  kind: U, from: '1.0.9',  group: U9 }
+          - { name: U11-r1, kind: U, from: '1.0.11', group: U11 }
+          - { name: U11-r2, kind: U, from: '1.0.11', group: U11 }
+          - { name: U11-r3, kind: U, from: '1.0.11', group: U11 }
+          - { name: L-old,  kind: L, from: '1.0.11', group: L-old }
+          - { name: L-new,  kind: L, from: 'new',    group: L-new }
+    steps:
+      - name: 要不要跑這一格
+        id: pick
+        shell: pwsh
+        env:
+          ONLY: ${{ inputs.only }}
+          GROUP: ${{ matrix.group }}
+          NAME: ${{ matrix.name }}
+        run: |
+          $want = @($env:ONLY -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+          $go = (-not $want.Count) -or ($want -contains $env:GROUP) -or ($want -contains $env:NAME)
+          "go=$($go.ToString().ToLower())" | Add-Content $env:GITHUB_OUTPUT
+          Write-Host "跑 $($env:NAME)：$go"
+      - uses: actions/checkout@v4
+        if: steps.pick.outputs.go == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: steps.pick.outputs.go == 'true'
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        if: steps.pick.outputs.go == 'true'
+        with:
+          python-version: '3.12'
+      - name: 下載草稿 release 裡的新版安裝檔（不公開）
+        if: steps.pick.outputs.go == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.draft_tag }}
+        run: |
+          $srv = Join-Path $env:RUNNER_TEMP 'srv'; New-Item -ItemType Directory -Force $srv | Out-Null
+          gh release download $env:TAG -R $env:GITHUB_REPOSITORY -D $srv -p 'autocut-setup-*.exe' -p 'autocut-setup-*.exe.blockmap' -p 'latest.yml'
+          if ($LASTEXITCODE) { throw '下載草稿 release 失敗' }
+          # 對 latest.yml 的 sha512，確認下載完整
+          $yml = Get-Content (Join-Path $srv 'latest.yml') -Raw
+          $exe = Get-ChildItem $srv -Filter 'autocut-setup-*.exe' | Select-Object -First 1
+          $want = ([regex]::Match($yml, '(?m)^sha512:\s*(\S+)')).Groups[1].Value
+          $sha = [Security.Cryptography.SHA512]::Create(); $fs = [IO.File]::OpenRead($exe.FullName)
+          try { $got = [Convert]::ToBase64String($sha.ComputeHash($fs)) } finally { $fs.Dispose() }
+          if ($got -ne $want) { throw "新版安裝檔檢查碼不一致" }
+          Write-Host ("新版安裝檔 {0}（{1:N1} MB），檢查碼和 latest.yml 一致" -f $exe.Name, ($exe.Length / 1MB))
+          "E2E_SRV=$srv" | Add-Content $env:GITHUB_ENV
+      - name: 先裝 ffmpeg（只有 L 要裝剪片環境）
+        if: steps.pick.outputs.go == 'true' && matrix.kind == 'L'
+        shell: pwsh
+        run: choco install ffmpeg -y --no-progress | Select-Object -Last 3
+      - name: 跑 ${{ matrix.name }}
+        if: steps.pick.outputs.go == 'true'
+        shell: pwsh
+        run: ./e2e/run-public.ps1 -Kind ${{ matrix.kind }} -From '${{ matrix.from }}' -Label '${{ matrix.name }}'
+      - name: 上傳結果（程式視窗截圖、紀錄）
+        if: always() && steps.pick.outputs.go == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ matrix.name }}
+          path: ${{ runner.temp }}\e2e-out\${{ matrix.name }}
+          if-no-files-found: warn

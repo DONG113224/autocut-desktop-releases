@@ -1,0 +1,79 @@
+# 公開倉庫的 Windows 真機實測：只有測試步驟，不含程式原始碼。
+# 要測的新版安裝檔放在這個倉庫的「草稿 release」（不公開），由 workflow 下載到 $env:E2E_SRV。
+#   U  學員手上真的舊版（1.0.9 或 1.0.11，從公開下載頁抓）→ 本機更新來源放新版 → 等它下載好 → 按 Enter（＝現在更新）
+#      → 看有沒有自己關掉、裝好新版、再自己打開；之後再點一次捷徑確認開得起來
+#   L  剪片環境真的裝好（照程式自己的安裝流程＋15 首音樂）後，第二、三次開程式「點開到視窗看得到」幾秒、檢查中再點一次會怎樣
+# 不登入、不碰任何帳號資料；截圖只拍程式視窗。
+param(
+  [Parameter(Mandatory)][ValidateSet('U', 'L')][string]$Kind,
+  [Parameter(Mandatory)][string]$From,   # U：舊版版號；L：要量的版本（'new'＝草稿裡的新版，或公開版版號）
+  [string]$Label = ''
+)
+$ErrorActionPreference = 'Continue'
+. "$PSScriptRoot/lib.ps1"
+$script:Shot = Join-Path $PSScriptRoot 'screenshot.ps1'
+if (-not $env:RUNNER_TEMP) { $env:RUNNER_TEMP = $env:TEMP }
+$script:Scenario = if ($Label) { $Label } else { "$Kind-$From" }
+$script:Out = Join-Path (Join-Path $env:RUNNER_TEMP 'e2e-out') $script:Scenario
+New-Item -ItemType Directory -Force $script:Out | Out-Null
+$newExe = Get-ChildItem $env:E2E_SRV -Filter 'autocut-setup-*.exe' | Select-Object -First 1
+$newVer = ([regex]::Match((Get-Content (Join-Path $env:E2E_SRV 'latest.yml') -Raw), '(?m)^version:\s*(\S+)')).Groups[1].Value
+
+Say "情境 $script:Scenario 開始；新版 $newVer（$($newExe.Name)）"
+Say ("系統：{0}" -f (Get-CimInstance Win32_OperatingSystem).Caption)
+Say ("node {0}；python {1}" -f (node -v), (python --version 2>&1))
+
+function Install-Env {
+  # 用程式自己的安裝流程把剪片環境裝好（-Yes 不跳視窗）；雲端電腦的 Python 3.12 由 workflow 先裝，ffmpeg 用 choco 先裝
+  Say '照程式自己的安裝流程裝環境（install_win.ps1 -Yes -NoPause）'
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $script:Kit 'tools\install_win.ps1') -Yes -NoPause *>&1 | Tee-Object -FilePath (Join-Path $script:Out 'install-env.log') | Out-Null
+  Say ("裝環境結束：結束碼 {0}，花 {1:N0} 秒；.venv 在不在：{2}" -f $LASTEXITCODE, $sw.Elapsed.TotalSeconds, (Test-Path (Join-Path $script:Kit '.venv\Scripts\python.exe')))
+  $bgm = Join-Path $script:Kit 'bgm'; New-Item -ItemType Directory -Force $bgm | Out-Null
+  $ff = (Get-Command ffmpeg -ErrorAction SilentlyContinue).Source
+  for ($i = @(Get-ChildItem $bgm -Filter *.mp3).Count; $i -lt 15; $i++) { & $ff -v error -y -f lavfi -i "sine=frequency=$(200 + $i * 30):duration=90" -b:a 128k (Join-Path $bgm "e2e-$i.mp3") }
+  Say ("音樂 {0} 首" -f @(Get-ChildItem $bgm -Filter *.mp3).Count)
+}
+
+$summary = [ordered]@{ scenario = $script:Scenario; newVersion = $newVer }
+try {
+  if ($Kind -eq 'U') {
+    Install-Version $From | Out-Null
+    Run-App (Get-AppExe) "$script:Scenario-0-first-launch" @('--timeout', '180')
+    Stop-App
+    Use-LocalUpdateServer $env:E2E_SRV
+    $r = Test-UpdateNow "$script:Scenario-update" $From $newVer
+    $summary.update = $r.result; $summary.installedVersion = $r.installedVersion; $summary.secondsToRelaunch = $r.secondsToRelaunch
+    Stop-App
+    $click = Test-ShortcutAfterStuck "$script:Scenario-after"
+    $summary.shortcutOpens = $click.opens
+    Dump-Registry "$script:Scenario-after"; Dump-Shortcuts "$script:Scenario-after" | Out-Null
+    $line = "- **$script:Scenario**：$From → $newVer 按「現在更新」＝**$($r.result)**（裝好的版本 $($r.installedVersion)、$($r.secondsToRelaunch) 秒）；之後點捷徑會開：**$($click.opens)**"
+  } else {
+    $exe = if ($From -eq 'new') { Install-Version $newVer $newExe.FullName } else { Install-Version $From }
+    Run-App $exe "$script:Scenario-1-first-launch" @('--timeout', '300')
+    Stop-App
+    Install-Env
+    Run-App $exe "$script:Scenario-2-second-launch" @('--timeout', '400', '--second-click-when', 'early')
+    Stop-App
+    Run-App $exe "$script:Scenario-3-third-launch" @('--timeout', '400')
+    Stop-App
+    Copy-Item (Join-Path $script:Kit 'shell.log') (Join-Path $script:Out 'shell.log') -ErrorAction SilentlyContinue
+    foreach ($n in 2, 3) {
+      $j = Get-Content (Join-Path $script:Out ("$script:Scenario-$n-" + $(if ($n -eq 2) { 'second' } else { 'third' }) + '-launch.json')) -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+      if ($j) { $summary["launch$n"] = [ordered]@{ result = $j.result; windowVisibleSec = if ($null -ne $j.msToWindowVisible) { [math]::Round($j.msToWindowVisible / 1000, 1) } else { $null }; leaveCheckingSec = if ($null -ne $j.msToLeaveChecking) { [math]::Round($j.msToLeaveChecking / 1000, 1) } else { $null }; finalTitle = $j.finalTitle; secondClick = $j.secondClick } }
+    }
+    $l2 = $summary.launch2; $l3 = $summary.launch3
+    $line = "- **$script:Scenario**：環境裝好後第 2 次開：視窗出現 **$($l2.windowVisibleSec) 秒**、離開檢查 $($l2.leaveCheckingSec) 秒（$($l2.finalTitle)）；第 3 次開：視窗 **$($l3.windowVisibleSec) 秒**、離開檢查 $($l3.leaveCheckingSec) 秒"
+  }
+  Say $line
+  if ($env:GITHUB_STEP_SUMMARY) { Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $line -Encoding utf8 }
+} catch {
+  Say ("實測腳本出錯：{0}" -f $_)
+  $summary.error = "$_"
+  $script:Failed = $true
+} finally {
+  Stop-App
+  $summary | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $script:Out 'result.json') -Encoding utf8
+}
+if ($script:Failed) { exit 1 }
