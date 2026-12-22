@@ -45,10 +45,20 @@ function Test-NormalClose([string]$exe, [string]$label) {
   while (((Get-Date) - $t0).TotalSeconds -lt 60 -and -not $win) { Start-Sleep -Milliseconds 500; $win = Get-AppProcesses | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1 }
   if (-not $win) { Say "$label：60 秒內沒看到視窗"; return [ordered]@{ windowSeen = $false; closed = $false } }
   Start-Sleep -Seconds 8
-  $null = $win.CloseMainWindow()
+  # 按關閉前先記下程式開著哪些視窗（有對話框擋著時，Windows 會不理主視窗的關閉）
+  $titles = @(Get-AppProcesses | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { "[{0}]" -f $_.MainWindowTitle }) -join ' '
+  Say "$label：按關閉前開著的視窗 $titles"
+  & powershell -NoProfile -ExecutionPolicy Bypass -File $script:Shot -Path (Join-Path $script:Out "$label-before-close.png")
+  $sent = $win.CloseMainWindow()
+  Say "$label：關閉要求送出去了嗎：$sent"
   $t1 = Get-Date
   while (((Get-Date) - $t1).TotalSeconds -lt 30 -and (@(Get-AppProcesses).Count -or (Get-EngineProcesses).Count)) { Start-Sleep -Milliseconds 500 }
   $left = @(Get-AppProcesses).Count; $engs = Get-EngineProcesses
+  if ($left) {
+    $after = @(Get-AppProcesses | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { "[{0}]" -f $_.MainWindowTitle }) -join ' '
+    Say "$label：關不掉，還開著的視窗 $after"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $script:Shot -Path (Join-Path $script:Out "$label-after-close.png")
+  }
   $eng = if ($null -eq $engs) { '無法確認' } else { $engs.Count }
   # 注意：公開實測不登入，引擎不會啟動；這格驗的是「外殼按關閉會真的結束、沒有殘留」。登入後開著引擎再關閉，要用測試版另外驗。
   $r = [ordered]@{ windowSeen = $true; closed = ($left -eq 0 -and $eng -eq 0); appLeft = $left; engineLeft = $eng; engineStarted = $false; seconds = [math]::Round(((Get-Date) - $t1).TotalSeconds, 1) }
