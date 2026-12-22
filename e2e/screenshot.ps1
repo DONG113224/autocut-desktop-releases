@@ -1,7 +1,8 @@
-# 只拍「剪輯程式自己的視窗」（含它跳出的對話框），不拍整個螢幕。存成 PNG。
-# 公開倉庫的日誌和附件人人看得到，所以只截程式視窗範圍；程式沒有視窗時不截圖，只在同名 .txt 寫「沒有視窗」。
+﻿# 只拍「剪輯程式自己的視窗」（含它跳出的對話框），一個視窗一張 PNG。
+# 公開倉庫的日誌和附件人人看得到：用 PrintWindow 直接向那個視窗要畫面，不從螢幕上截（不會截到蓋在上面的別的視窗）；
+# 程式沒有視窗時不截圖，只在同名 .txt 寫「沒有視窗」。
 param([Parameter(Mandatory)][string]$Path)
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -AssemblyName System.Drawing
 Add-Type -Namespace E2e -Name Shot -MemberDefinition @'
 public delegate bool EnumProc(System.IntPtr h, System.IntPtr l);
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
@@ -10,9 +11,9 @@ public delegate bool EnumProc(System.IntPtr h, System.IntPtr l);
 [DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr h);
 [DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h);
 [DllImport("user32.dll")] public static extern bool GetWindowRect(System.IntPtr h, out RECT r);
-[DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);
 [DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int n);
 [DllImport("user32.dll")] public static extern bool IsHungAppWindow(System.IntPtr h);
+[DllImport("user32.dll")] public static extern bool PrintWindow(System.IntPtr h, System.IntPtr hdc, uint flags);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(System.IntPtr h, System.Text.StringBuilder s, int n);
 public static System.Collections.Generic.List<System.IntPtr> Wins(uint[] pids) {
   var list = new System.Collections.Generic.List<System.IntPtr>();
@@ -21,39 +22,30 @@ public static System.Collections.Generic.List<System.IntPtr> Wins(uint[] pids) {
   return list;
 }
 '@ -ErrorAction SilentlyContinue
-# 先把其他視窗縮到最小（雲端電腦的黑色主控台會擋住），再把程式視窗叫回來
-(New-Object -ComObject Shell.Application).MinimizeAll()
-Start-Sleep -Milliseconds 700
-$procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$env:LOCALAPPDATA\Programs\*" })
+$appDir = Join-Path $env:LOCALAPPDATA 'Programs\autocut-desktop'
+$procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$appDir\*" })
 $pids = [uint32[]]@($procs | ForEach-Object { [uint32]$_.Id })
 $info = @()
-foreach ($p in $procs | Where-Object { $_.MainWindowHandle -ne 0 }) {
-  [E2e.Shot]::ShowWindow($p.MainWindowHandle, 9) | Out-Null
-  [E2e.Shot]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
-  $info += ('window="{0}" responding={1} hung={2}' -f $p.MainWindowTitle, $p.Responding, [E2e.Shot]::IsHungAppWindow($p.MainWindowHandle))
-}
-Start-Sleep -Milliseconds 800
-# 程式所有看得到的視窗（主視窗＋對話框）合起來的範圍
-$l = [int]::MaxValue; $t = [int]::MaxValue; $r = [int]::MinValue; $b = [int]::MinValue
+$n = 0
+$base = [IO.Path]::Combine([IO.Path]::GetDirectoryName($Path), [IO.Path]::GetFileNameWithoutExtension($Path))
 foreach ($h in [E2e.Shot]::Wins($pids)) {
-  if ([E2e.Shot]::IsIconic($h)) { continue }
+  if ([E2e.Shot]::IsIconic($h)) { [E2e.Shot]::ShowWindow($h, 9) | Out-Null; Start-Sleep -Milliseconds 400 }
   $rc = New-Object E2e.Shot+RECT
   if (-not [E2e.Shot]::GetWindowRect($h, [ref]$rc)) { continue }
-  if ($rc.R - $rc.L -lt 40 -or $rc.B - $rc.T -lt 40) { continue }
+  $w = $rc.R - $rc.L; $hh = $rc.B - $rc.T
+  if ($w -lt 40 -or $hh -lt 40) { continue }
   $sb = New-Object System.Text.StringBuilder 256; [E2e.Shot]::GetWindowText($h, $sb, 256) | Out-Null
-  $info += ('visible="{0}" {1}x{2}' -f $sb, ($rc.R - $rc.L), ($rc.B - $rc.T))
-  $l = [math]::Min($l, $rc.L); $t = [math]::Min($t, $rc.T); $r = [math]::Max($r, $rc.R); $b = [math]::Max($b, $rc.B)
-}
-$vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
-if ($r -gt $l -and $b -gt $t) {
-  $l = [math]::Max($l, $vs.Left); $t = [math]::Max($t, $vs.Top); $r = [math]::Min($r, $vs.Right); $b = [math]::Min($b, $vs.Bottom)
-  $bmp = New-Object System.Drawing.Bitmap ($r - $l), ($b - $t)
+  $bmp = New-Object System.Drawing.Bitmap $w, $hh
   $g = [System.Drawing.Graphics]::FromImage($bmp)
-  $g.CopyFromScreen((New-Object System.Drawing.Point $l, $t), [System.Drawing.Point]::Empty, $bmp.Size)
-  $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+  $hdc = $g.GetHdc()
+  $ok = [E2e.Shot]::PrintWindow($h, $hdc, 2)          # 2＝PW_RENDERFULLCONTENT（Chromium 畫面也拍得到）
+  $g.ReleaseHdc($hdc)
+  $file = if ($n -eq 0) { $Path } else { "{0}_w{1}.png" -f $base, ($n + 1) }
+  if ($ok) { $bmp.Save($file, [System.Drawing.Imaging.ImageFormat]::Png); $n++ }
   $g.Dispose(); $bmp.Dispose()
-} else {
-  $info += 'no app window (no visible window) — 沒截圖'
+  $info += ('window="{0}" {1}x{2} printed={3} hung={4}' -f $sb, $w, $hh, $ok, [E2e.Shot]::IsHungAppWindow($h))
 }
+if (-not $n) { $info += 'no app window (no visible window) — 沒截圖' }
 $info += ('app processes={0}' -f $procs.Count)
 $info | Set-Content -Path ([IO.Path]::ChangeExtension($Path, '.txt')) -Encoding utf8
+exit 0

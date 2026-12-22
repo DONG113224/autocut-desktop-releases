@@ -215,7 +215,7 @@ async function run() {
   }
   const readPage = async () => {
     await connect();
-    const r = await cdp('Runtime.evaluate', { expression: `JSON.stringify({t:(document.getElementById('t')||{}).textContent||null,d:((document.getElementById('d')||{}).textContent||'').slice(0,90),href:location.href.slice(-40),doc:document.title})`, returnByValue: true });
+    const r = await cdp('Runtime.evaluate', { expression: `JSON.stringify({t:(document.getElementById('t')||{}).textContent||null,d:((document.getElementById('d')||{}).textContent||'').slice(0,90),href:(location.origin+location.pathname).slice(-40),doc:document.title})`, returnByValue: true });
     return JSON.parse(r.result.result.value);
   };
 

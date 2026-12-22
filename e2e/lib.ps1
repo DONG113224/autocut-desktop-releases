@@ -1,17 +1,25 @@
-# Windows 真機實測的共用函式（被 run-scenario.ps1 引用）
+﻿# Windows 真機實測的共用函式（被 run-scenario.ps1 引用）
 $script:Kit = Join-Path $env:LOCALAPPDATA 'AutoCutKit'
 $script:E2e = Join-Path $PSScriptRoot 'e2e.cjs'
 $script:Shot = Join-Path $PSScriptRoot 'screenshot.ps1'
 $script:Releases = 'https://github.com/DONG113224/autocut-desktop-releases/releases/download'
 
 function Say([string]$m) {
+  # 公開日誌：網址後面的參數一律遮掉（可能帶一次性通行碼或下載參數）
+  $m = $m -replace '(https?://[^\s?#]+)[?#]\S*', '$1?…'
   $l = '[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $m
   Write-Host $l
   if ($script:Out) { Add-Content -Path (Join-Path $script:Out 'scenario.log') -Value $l -Encoding utf8 }
 }
 
+# 只算這個程式自己的安裝資料夾（不要把雲端電腦上別的程式算進來）
+$script:AppDir = Join-Path $env:LOCALAPPDATA 'Programs\autocut-desktop'
 function Get-AppProcesses {
-  Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like "$env:LOCALAPPDATA\Programs\*" }
+  Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like "$script:AppDir\*" }
+}
+# 剪片引擎（工具包裡的 Python）有沒有殘留
+function Get-EngineProcesses {
+  @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*AutoCutKit*app.py*" })
 }
 function Stop-App {
   $p = @(Get-AppProcesses)
@@ -242,7 +250,8 @@ function Test-UpdateNow([string]$label, [string]$fromVer, [string]$expectVer) {
     if (-not $ok) {
       $res.dialogs = @(Get-WindowsOfApp)
       # 殘留的程式是哪幾個、有沒有回應（找原因用）
-      $res.leftover = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$env:LOCALAPPDATA\Programs\*" } | ForEach-Object { $gp = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; '{0} responding={1} cmd={2}' -f $_.ProcessId, $gp.Responding, ($_.CommandLine -replace '^"[^"]+"\s*', '').Substring(0, [math]::Min(160, ($_.CommandLine -replace '^"[^"]+"\s*', '').Length)) })
+      # 只記程式種類（--type=…）和有沒有回應，不記完整指令（公開日誌）
+      $res.leftover = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$script:AppDir\*" } | ForEach-Object { $gp = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; $ty = ([regex]::Match([string]$_.CommandLine, '--type=(\S+)')).Groups[1].Value; '{0} responding={1} type={2}' -f $_.ProcessId, $gp.Responding, $(if ($ty) { $ty } else { 'main' }) })
       foreach ($l in $res.leftover) { Say "殘留程式：$l" }
     }
     Say ("按 Enter 後：結果 {0}；裝好的版本 {1}；程式行程 {2} 個；視窗 {3}；花 {4} 秒" -f $res.result, $res.installedVersion, $res.appProcesses, ($res.windows -join ' | '), $res.secondsToRelaunch)
@@ -256,9 +265,10 @@ function Use-LocalUpdateServer([string]$dir) {
   # 不發佈任何東西：把本機資料夾當成更新來源，再把裝好的程式的更新設定指過來
   if (-not (Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue)) { Start-Process -FilePath python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1' -WorkingDirectory $dir -WindowStyle Hidden | Out-Null; Start-Sleep -Seconds 3 }
   $yml = Join-Path (Split-Path (Get-AppExe)) 'resources\app-update.yml'
-  if (Test-Path $yml) { Say ('原本的更新設定：' + ((Get-Content $yml -Raw) -replace "`r?`n", ' / ')) }
+  # 公開日誌不印原本的更新設定內容，只說有沒有、改成本機來源
+  Say ('原本的更新設定在不在：' + (Test-Path $yml))
   "provider: generic`nurl: http://127.0.0.1:8765/`nupdaterCacheDirName: autocut-desktop-updater`n" | Set-Content -Path $yml -Encoding utf8 -NoNewline
-  Say ('更新設定改成本機：' + ((Get-Content $yml -Raw) -replace "`r?`n", ' / '))
+  Say '更新設定改成本機來源（127.0.0.1:8765）'
   try { $r = Invoke-WebRequest 'http://127.0.0.1:8765/latest.yml' -UseBasicParsing; Say ('本機更新來源 latest.yml 讀得到：' + ([Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray()) -split "`n")[0]) } catch { Say "本機更新來源讀不到：$_" }
 }
 

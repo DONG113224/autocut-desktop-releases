@@ -22,7 +22,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   e2e:
-    if: github.repository == 'DONG113224/autocut-desktop-releases'
+    # 只在這個倉庫、只用 main 分支上的測試步驟跑（選錯分支不會跑）
+    if: github.repository == 'DONG113224/autocut-desktop-releases' && github.ref == 'refs/heads/main'
     runs-on: windows-latest
     timeout-minutes: 60
     strategy:
@@ -50,18 +51,30 @@ jobs:
           $go = (-not $want.Count) -or ($want -contains $env:GROUP) -or ($want -contains $env:NAME)
           "go=$($go.ToString().ToLower())" | Add-Content $env:GITHUB_OUTPUT
           Write-Host "跑 $($env:NAME)：$go"
-      - uses: actions/checkout@v4
+      # 第三方步驟固定到完整的版本碼（防止被換掉）
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: steps.pick.outputs.go == 'true'
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: steps.pick.outputs.go == 'true'
         with:
           node-version: 24
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         if: steps.pick.outputs.go == 'true'
         with:
           python-version: '3.12'
+      - name: 先檢查測試腳本 Windows PowerShell 讀得懂（中文要有 BOM）
+        if: steps.pick.outputs.go == 'true'
+        shell: powershell
+        run: |
+          $bad = 0
+          foreach ($f in Get-ChildItem e2e -Filter *.ps1) {
+            $err = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$err)
+            if ($err) { $bad++; Write-Host "讀不懂：$($f.Name)：$($err[0].Message)" }
+          }
+          if ($bad) { exit 1 }
+          Write-Host '測試腳本都讀得懂'
       - name: 下載草稿 release 裡的新版安裝檔（不公開）
         if: steps.pick.outputs.go == 'true'
         shell: pwsh
@@ -69,6 +82,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.draft_tag }}
         run: |
+          # 先確認這個標籤真的是「草稿」（不是公開版），名字也對
+          $rel = gh release view $env:TAG -R $env:GITHUB_REPOSITORY --json isDraft,tagName | ConvertFrom-Json
+          if ($LASTEXITCODE -or -not $rel.isDraft) { throw "標籤 $env:TAG 不是草稿 release，不跑" }
+          if ($rel.tagName -notmatch '^e2e-\d+\.\d+\.\d+$') { throw "草稿標籤要長得像 e2e-x.y.z" }
           $srv = Join-Path $env:RUNNER_TEMP 'srv'; New-Item -ItemType Directory -Force $srv | Out-Null
           gh release download $env:TAG -R $env:GITHUB_REPOSITORY -D $srv -p 'autocut-setup-*.exe' -p 'autocut-setup-*.exe.blockmap' -p 'latest.yml'
           if ($LASTEXITCODE) { throw '下載草稿 release 失敗' }
@@ -79,6 +96,8 @@ jobs:
           $sha = [Security.Cryptography.SHA512]::Create(); $fs = [IO.File]::OpenRead($exe.FullName)
           try { $got = [Convert]::ToBase64String($sha.ComputeHash($fs)) } finally { $fs.Dispose() }
           if ($got -ne $want) { throw "新版安裝檔檢查碼不一致" }
+          $ver = ([regex]::Match($yml, '(?m)^version:\s*(\S+)')).Groups[1].Value
+          if ("e2e-$ver" -ne $env:TAG -or $exe.Name -ne "autocut-setup-$ver.exe") { throw "草稿裡的版本（$ver）跟標籤 $env:TAG 對不上" }
           Write-Host ("新版安裝檔 {0}（{1:N1} MB），檢查碼和 latest.yml 一致" -f $exe.Name, ($exe.Length / 1MB))
           "E2E_SRV=$srv" | Add-Content $env:GITHUB_ENV
       - name: 先裝 ffmpeg（只有 L 要裝剪片環境）
@@ -91,7 +110,7 @@ jobs:
         run: ./e2e/run-public.ps1 -Kind ${{ matrix.kind }} -From '${{ matrix.from }}' -Label '${{ matrix.name }}'
       - name: 上傳結果（程式視窗截圖、紀錄）
         if: always() && steps.pick.outputs.go == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: e2e-${{ matrix.name }}
           path: ${{ runner.temp }}\e2e-out\${{ matrix.name }}

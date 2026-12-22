@@ -1,4 +1,4 @@
-# 公開倉庫的 Windows 真機實測：只有測試步驟，不含程式原始碼。
+﻿# 公開倉庫的 Windows 真機實測：只有測試步驟，不含程式原始碼。
 # 要測的新版安裝檔放在這個倉庫的「草稿 release」（不公開），由 workflow 下載到 $env:E2E_SRV。
 #   U  學員手上真的舊版（1.0.9 或 1.0.11，從公開下載頁抓）→ 本機更新來源放新版 → 等它下載好 → 按 Enter（＝現在更新）
 #      → 看有沒有自己關掉、裝好新版、再自己打開；之後再點一次捷徑確認開得起來
@@ -35,6 +35,27 @@ function Install-Env {
   Say ("音樂 {0} 首" -f @(Get-ChildItem $bgm -Filter *.mp3).Count)
 }
 
+# 正常關閉：點開、等視窗出現、按右上角關閉（不是強制殺），看程式和剪片引擎有沒有全部結束
+function Test-NormalClose([string]$exe, [string]$label) {
+  Stop-App
+  $p = Start-Process -FilePath $exe -PassThru
+  $t0 = Get-Date; $win = $null
+  while (((Get-Date) - $t0).TotalSeconds -lt 60 -and -not $win) { Start-Sleep -Milliseconds 500; $win = Get-AppProcesses | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1 }
+  if (-not $win) { Say "$label：60 秒內沒看到視窗"; return [ordered]@{ windowSeen = $false; closed = $false } }
+  Start-Sleep -Seconds 8
+  $null = $win.CloseMainWindow()
+  $t1 = Get-Date
+  while (((Get-Date) - $t1).TotalSeconds -lt 30 -and (@(Get-AppProcesses).Count -or (Get-EngineProcesses).Count)) { Start-Sleep -Milliseconds 500 }
+  $left = @(Get-AppProcesses).Count; $eng = (Get-EngineProcesses).Count
+  $r = [ordered]@{ windowSeen = $true; closed = ($left -eq 0 -and $eng -eq 0); appLeft = $left; engineLeft = $eng; seconds = [math]::Round(((Get-Date) - $t1).TotalSeconds, 1) }
+  Say ("$label：按關閉後 {0} 秒，程式剩 {1} 個、剪片引擎剩 {2} 個" -f $r.seconds, $left, $eng)
+  return $r
+}
+
+# 每一格的「通過條件」：有一項不符合就記下來，最後結束碼不是 0（Actions 顯示紅燈）
+$script:Fails = @()
+function Expect([bool]$ok, [string]$what) { if (-not $ok) { $script:Fails += $what; Say "❌ 沒通過：$what" } }
+
 $summary = [ordered]@{ scenario = $script:Scenario; newVersion = $newVer }
 try {
   if ($Kind -eq 'U') {
@@ -48,6 +69,9 @@ try {
     $click = Test-ShortcutAfterStuck "$script:Scenario-after"
     $summary.shortcutOpens = $click.opens
     Dump-Registry "$script:Scenario-after"; Dump-Shortcuts "$script:Scenario-after" | Out-Null
+    Expect ($r.result -eq 'updated-and-reopened') "按「現在更新」要自己關掉、裝好、再打開（實際：$($r.result)）"
+    Expect ($r.installedVersion -eq $newVer) "裝好的版本要是 $newVer（實際：$($r.installedVersion)）"
+    Expect ([bool]$click.opens) '更新後點捷徑要打得開'
     $line = "- **$script:Scenario**：$From → $newVer 按「現在更新」＝**$($r.result)**（裝好的版本 $($r.installedVersion)、$($r.secondsToRelaunch) 秒）；之後點捷徑會開：**$($click.opens)**"
   } else {
     $exe = if ($From -eq 'new') { Install-Version $newVer $newExe.FullName } else { Install-Version $From }
@@ -64,8 +88,27 @@ try {
       if ($j) { $summary["launch$n"] = [ordered]@{ result = $j.result; windowVisibleSec = if ($null -ne $j.msToWindowVisible) { [math]::Round($j.msToWindowVisible / 1000, 1) } else { $null }; leaveCheckingSec = if ($null -ne $j.msToLeaveChecking) { [math]::Round($j.msToLeaveChecking / 1000, 1) } else { $null }; finalTitle = $j.finalTitle; secondClick = $j.secondClick } }
     }
     $l2 = $summary.launch2; $l3 = $summary.launch3
+    $baseline = $From -ne 'new'     # L-old＝舊版對照組：只記錄、不判通過
+    if ($baseline) {
+      Say '這格是舊版對照組：只記錄數字，不判通過'
+    } else {
+      $summary.normalClose = Test-NormalClose $exe "$script:Scenario-4-normal-close"
+      foreach ($n in 2, 3) {
+        $j = $summary["launch$n"]
+        Expect ($null -ne $j) "第 $n 次開要有量測結果"
+        if ($j) {
+          Expect ($j.result -eq 'left-checking') "第 $n 次開要離開檢查畫面（實際：$($j.result)）"
+          Expect ($null -ne $j.windowVisibleSec -and $j.windowVisibleSec -le 10) "第 $n 次開，視窗 10 秒內要出現（實際：$($j.windowVisibleSec)）"
+          Expect ($null -ne $j.leaveCheckingSec -and $j.leaveCheckingSec -le 60) "第 $n 次開，60 秒內要離開檢查（實際：$($j.leaveCheckingSec)）"
+          Expect ($j.finalTitle -eq '請先登入帳號') "第 $n 次開，沒登入要停在「請先登入帳號」（實際：$($j.finalTitle)）"
+        }
+      }
+      Expect ($null -ne $l2.secondClick -and $null -ne $l2.secondClick.secondProcessExitedAt) '檢查中再點一次程式，第二個要自己結束（把原本的視窗叫到前面）'
+      Expect ([bool]$summary.normalClose.closed) '按右上角關閉後，程式和剪片引擎都要結束'
+    }
     $line = "- **$script:Scenario**：環境裝好後第 2 次開：視窗出現 **$($l2.windowVisibleSec) 秒**、離開檢查 $($l2.leaveCheckingSec) 秒（$($l2.finalTitle)）；第 3 次開：視窗 **$($l3.windowVisibleSec) 秒**、離開檢查 $($l3.leaveCheckingSec) 秒"
   }
+  if ($script:Fails.Count) { $line += "　❌ 沒通過：" + ($script:Fails -join '；') } else { $line += '　✅' }
   Say $line
   if ($env:GITHUB_STEP_SUMMARY) { Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $line -Encoding utf8 }
 } catch {
@@ -74,6 +117,10 @@ try {
   $script:Failed = $true
 } finally {
   Stop-App
+  $summary.fails = @($script:Fails)
+  $summary.passed = (-not $script:Failed) -and ($script:Fails.Count -eq 0)
   $summary | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $script:Out 'result.json') -Encoding utf8
 }
-if ($script:Failed) { exit 1 }
+# 結束碼只看通過條件（不看中間截圖等外部指令的結束碼）
+if ($script:Failed -or $script:Fails.Count) { exit 1 }
+exit 0
