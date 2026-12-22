@@ -27,13 +27,20 @@ function Get-AppProcesses {
 function Get-EngineProcesses {
   try { return ,@(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction Stop | Where-Object { $_.CommandLine -like "*AutoCutKit*app.py*" }) } catch { return $null }
 }
-# shell.log 最後一個「畫面：階段｜標題」
+# shell.log 裡「現在開著的這支程式」最後一次啟動之後的最後一個「畫面：階段｜標題」＋版本
+# （只認正在跑的程式 pid 寫的啟動紀錄：舊紀錄、上一次的成功畫面不能讓這次假綠燈；Codex 第三輪 57、58）
 function Get-LastScreen {
   $f = Join-Path $script:Kit 'shell.log'
   if (-not (Test-Path $f)) { return $null }
-  $m = [regex]::Matches((Get-Content $f -Raw -Encoding utf8), '畫面：([^｜\r\n]*)｜([^\r\n]*)')
-  if (-not $m.Count) { return $null }
-  $l = $m[$m.Count - 1]; return [pscustomobject]@{ phase = $l.Groups[1].Value.Trim(); title = $l.Groups[2].Value.Trim() }
+  $text = Get-Content $f -Raw -Encoding utf8
+  $pids = @(Get-AppProcesses | ForEach-Object { [int]$_.Id })
+  $starts = @([regex]::Matches($text, '啟動#\d+ 開始（版本 ([^、]+)、pid (\d+)') | Where-Object { $pids -contains [int]$_.Groups[2].Value })
+  if (-not $starts.Count) { return $null }
+  $st = $starts[$starts.Count - 1]
+  $m = [regex]::Matches($text.Substring($st.Index), '畫面：([^｜\r\n]*)｜([^\r\n]*)')
+  if (-not $m.Count) { return [pscustomobject]@{ phase = ''; title = ''; version = $st.Groups[1].Value; pid = [int]$st.Groups[2].Value } }
+  $l = $m[$m.Count - 1]
+  return [pscustomobject]@{ phase = $l.Groups[1].Value.Trim(); title = $l.Groups[2].Value.Trim(); version = $st.Groups[1].Value; pid = [int]$st.Groups[2].Value }
 }
 # 等程式離開檢查、停在一個畫面（最多 $sec 秒）
 function Wait-Screen([int]$sec = 60) {

@@ -72,9 +72,9 @@ try {
     $r = Test-UpdateNow "$script:Scenario-update" $From $newVer
     $summary.update = $r.result; $summary.installedVersion = $r.installedVersion; $summary.secondsToRelaunch = $r.secondsToRelaunch
     # 重開的真的是新版、而且停在正常畫面（不是錯誤、不是一直檢查）
-    $main = Get-AppProcesses | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-    $summary.runningVersion = if ($main) { (Get-Item $main.Path).VersionInfo.ProductVersion } else { $null }
+    # 版本看程式自己寫的啟動紀錄（主程式檔的版本資訊沒改寫，會是 Electron 的版本）
     $summary.screenAfterUpdate = Wait-Screen 60
+    $summary.runningVersion = if ($summary.screenAfterUpdate) { $summary.screenAfterUpdate.version } else { $null }
     Say ("更新後跑的版本：{0}；畫面：{1}" -f $summary.runningVersion, $(if ($summary.screenAfterUpdate) { "$($summary.screenAfterUpdate.phase)｜$($summary.screenAfterUpdate.title)" } else { '沒有畫面紀錄' }))
     Stop-App
     $click = Test-ShortcutAfterStuck "$script:Scenario-after"
@@ -83,7 +83,7 @@ try {
     Expect ($r.result -eq 'updated-and-reopened') "按「現在更新」要自己關掉、裝好、再打開（實際：$($r.result)）"
     Expect ($r.installedVersion -eq $newVer) "裝好的版本要是 $newVer（實際：$($r.installedVersion)）"
     Expect ([bool]$click.opens) '更新後點捷徑要打得開'
-    Expect ("$($summary.runningVersion)" -like "$newVer*") "重開的程式要是 $newVer（實際：$($summary.runningVersion)）"
+    Expect ("$($summary.runningVersion)" -eq "$newVer") "重開的程式要是 $newVer（實際：$($summary.runningVersion)）"
     Expect ($summary.screenAfterUpdate -and $summary.screenAfterUpdate.phase -in $okScreens) "更新重開後要停在正常畫面（實際：$($summary.screenAfterUpdate.phase)｜$($summary.screenAfterUpdate.title)）"
     Expect ($click.screen -and $click.screen.phase -in $okScreens) "點捷徑後要停在正常畫面（實際：$($click.screen.phase)｜$($click.screen.title)）"
     $line = "- **$script:Scenario**：$From → $newVer 按「現在更新」＝**$($r.result)**（裝好的版本 $($r.installedVersion)、$($r.secondsToRelaunch) 秒）；之後點捷徑會開：**$($click.opens)**"

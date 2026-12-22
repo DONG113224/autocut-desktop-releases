@@ -75,10 +75,11 @@ jobs:
           $bad = 0
           foreach ($f in Get-ChildItem e2e -Filter *.ps1) {
             $err = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$err)
-            if ($err) { $bad++; Write-Host "讀不懂：$($f.Name)：$($err[0].Message)" }
+            # ASCII only in this inline script: Windows PowerShell 5.1 reads it without BOM
+            if ($err) { $bad++; Write-Host "PARSE FAIL: $($f.Name): $($err[0].Message)" }
           }
           if ($bad) { exit 1 }
-          Write-Host '測試腳本都讀得懂'
+          Write-Host 'all e2e scripts parse OK'
       - name: 下載草稿 release 裡的新版安裝檔（不公開）
         if: steps.pick.outputs.go == 'true'
         shell: pwsh

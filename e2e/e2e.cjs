@@ -180,6 +180,24 @@ async function run() {
   const T0 = Date.now(), t = () => Date.now() - T0;
   const ev = m => { events.push({ t: t(), m }); console.log(`[+${(t() / 1000).toFixed(1)}s] ${m}`); };
 
+  // 不用偵錯參數（正式版看到會直接結束）：讀程式自己寫的 shell.log「畫面：階段｜標題」，看現在停在哪個畫面。
+  // 只看這次啟動之後新寫的部分。舊版（1.0.11 以前）不寫這行，就只量視窗出現。
+  const shellLog = path.join(kit, 'shell.log');
+  let logFrom = 0, appVersion = null; try { logFrom = fs.statSync(shellLog).size; } catch { /* 還沒有 */ }
+  const readPage = async () => {
+    let text = '';
+    try { const fd = fs.openSync(shellLog, 'r'); const size = fs.fstatSync(fd).size; const buf = Buffer.alloc(Math.max(0, size - logFrom)); fs.readSync(fd, buf, 0, buf.length, logFrom); fs.closeSync(fd); text = buf.toString('utf8'); } catch { return null; }
+    // 只認這支程式（pid）這次啟動之後寫的畫面紀錄（Codex 第三輪 58：舊紀錄不能讓這次假綠燈）
+    const starts = [...text.matchAll(/啟動#\d+ 開始（版本 ([^、]+)、pid (\d+)/g)].filter(m => Number(m[2]) === child.pid);
+    if (!starts.length) return null;
+    const lastStart = starts[starts.length - 1];
+    appVersion = lastStart[1];
+    const all = [...text.slice(lastStart.index).matchAll(/畫面：([^｜\r\n]*)｜([^\r\n]*)/g)];
+    if (!all.length) return null;
+    const last = all[all.length - 1];
+    return { t: last[2].trim(), d: '', href: last[1].trim(), doc: '' };
+  };
+
   // --keep 要讓程式在量完後繼續開著：Windows 上 node 結束時會連帶關掉自己開的子程式，所以要「脫離」
   const child = spawn(exe, [], { stdio: 'ignore', windowsHide: false, detached: keep });
   let exited = null;
@@ -192,19 +210,6 @@ async function run() {
     w.stdout.on('data', d => { const m = /VISIBLE\|(.*)/.exec(String(d)); if (m && msToWindow == null) { msToWindow = t(); windowTitle = m[1].trim(); ev('視窗出現了（看得到）：' + windowTitle); } });
     process.on('exit', () => { try { w.kill(); } catch { /* */ } });
   }
-
-  // 不用偵錯參數（正式版看到會直接結束）：讀程式自己寫的 shell.log「畫面：階段｜標題」，看現在停在哪個畫面。
-  // 只看這次啟動之後新寫的部分。舊版（1.0.11 以前）不寫這行，就只量視窗出現。
-  const shellLog = path.join(kit, 'shell.log');
-  let logFrom = 0; try { logFrom = fs.statSync(shellLog).size; } catch { /* 還沒有 */ }
-  const readPage = async () => {
-    let text = '';
-    try { const fd = fs.openSync(shellLog, 'r'); const size = fs.fstatSync(fd).size; const buf = Buffer.alloc(Math.max(0, size - logFrom)); fs.readSync(fd, buf, 0, buf.length, logFrom); fs.closeSync(fd); text = buf.toString('utf8'); } catch { return null; }
-    const all = [...text.matchAll(/畫面：([^｜\r\n]*)｜([^\r\n]*)/g)];
-    if (!all.length) return null;
-    const last = all[all.length - 1];
-    return { t: last[2].trim(), d: '', href: last[1].trim(), doc: '' };
-  };
 
   const state = { firstResponse: null, left: null, finalTitle: null, killedAt: null, secondClick: null, result: null };
   let shotN = 0, lastKey = '', lastStatusPoll = 0, rowStatus = '?', condSince = { stage: null, backup: null }, secondDone = false, lastKeep = 0;
@@ -259,7 +264,7 @@ async function run() {
   if (!state.result) { state.result = 'timeout'; ev(`逾時（${timeout / 1000} 秒）仍停在檢查畫面`); }
   if (ps1 && state.result !== 'killed-by-test') await screenshot(ps1, path.join(outDir, label + '_final.png'));
   if (!keep && !exited) { killTree(child.pid); ev('量測結束，關掉程式'); }
-  const result = { label, exe, startedAt: new Date(T0).toISOString(), result: state.result, msToWindowVisible: msToWindow, windowTitle, msToFirstResponse: state.firstResponse, msToLeaveChecking: state.left,
+  const result = { label, exe, startedAt: new Date(T0).toISOString(), result: state.result, appVersion, msToWindowVisible: msToWindow, windowTitle, msToFirstResponse: state.firstResponse, msToLeaveChecking: state.left,
     finalTitle: state.finalTitle, killedAtMs: state.killedAt, secondClick: state.secondClick, exited, events, samples };
   fs.writeFileSync(path.join(outDir, label + '.json'), JSON.stringify(result, null, 2));
   console.log(`[${label}] 結果=${state.result}；視窗出現=${msToWindow == null ? '—' : (msToWindow / 1000).toFixed(1) + 's'}；視窗首次回應=${state.firstResponse == null ? '—' : (state.firstResponse / 1000).toFixed(1) + 's'}；離開檢查=${state.left == null ? '—' : (state.left / 1000).toFixed(1) + 's'}；最後畫面=${state.finalTitle}`);
