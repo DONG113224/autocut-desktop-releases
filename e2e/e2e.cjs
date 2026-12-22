@@ -174,49 +174,36 @@ async function run() {
   const timeout = Number(arg('timeout', 900)) * 1000, linger = Number(arg('linger', 4000));
   const killWhen = arg('kill-when', null), killDelay = Number(arg('kill-delay', 6000));
   const secondWhen = arg('second-click-when', null), keep = !!arg('keep', false), ps1 = arg('shot', null);
-  const port = 9333, stage = kit + '.shell-stage', backup = kit + '.shell-backup';
+  const stage = kit + '.shell-stage', backup = kit + '.shell-backup';
   fs.mkdirSync(outDir, { recursive: true });
   const events = [], samples = [];
   const T0 = Date.now(), t = () => Date.now() - T0;
   const ev = m => { events.push({ t: t(), m }); console.log(`[+${(t() / 1000).toFixed(1)}s] ${m}`); };
 
   // --keep 要讓程式在量完後繼續開著：Windows 上 node 結束時會連帶關掉自己開的子程式，所以要「脫離」
-  const child = spawn(exe, ['--remote-debugging-port=' + port], { stdio: 'ignore', windowsHide: false, detached: keep });
+  const child = spawn(exe, [], { stdio: 'ignore', windowsHide: false, detached: keep });
   let exited = null;
   child.on('exit', (code, sig) => { exited = { t: t(), code, sig }; ev('程式結束 code=' + code + ' sig=' + sig); });
   ev(`已啟動 ${path.basename(exe)} pid=${child.pid}`);
   // 另開一個小程式盯著「視窗真的看得到」的時間點（學員看到的是視窗）
   let msToWindow = null, windowTitle = null;
   if (process.platform === 'win32') {
-    const w = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'window-watch.ps1'), '-Seconds', String(Math.round(timeout / 1000))], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const w = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'window-watch.ps1'), '-Seconds', String(Math.round(timeout / 1000)), '-Exe', exe], { stdio: ['ignore', 'pipe', 'ignore'] });
     w.stdout.on('data', d => { const m = /VISIBLE\|(.*)/.exec(String(d)); if (m && msToWindow == null) { msToWindow = t(); windowTitle = m[1].trim(); ev('視窗出現了（看得到）：' + windowTitle); } });
     process.on('exit', () => { try { w.kill(); } catch { /* */ } });
   }
 
-  // CDP：連到視窗頁面，讀畫面上「正在檢查…」之類的標題
-  let ws = null, wsId = 0; const waiting = new Map(); let target = null;
-  const cdp = (method, params, ms = 2500) => new Promise((resolve, reject) => {
-    if (!ws || ws.readyState !== 1) return reject(new Error('no-ws'));
-    const id = ++wsId; const to = setTimeout(() => { waiting.delete(id); reject(new Error('timeout')); }, ms);
-    waiting.set(id, v => { clearTimeout(to); resolve(v); });
-    ws.send(JSON.stringify({ id, method, params }));
-  });
-  async function connect() {
-    const r = await fetch(`http://127.0.0.1:${port}/json`, { signal: AbortSignal.timeout(1200) });
-    const pages = (await r.json()).filter(p => p.type === 'page');
-    if (!pages.length) throw new Error('no-page');
-    const p = pages[0];
-    if (ws && target === p.id && ws.readyState === 1) return;
-    try { ws && ws.close(); } catch { /* */ }
-    target = p.id;
-    ws = new WebSocket(p.webSocketDebuggerUrl);
-    ws.onmessage = m => { const d = JSON.parse(m.data); if (d.id && waiting.has(d.id)) { waiting.get(d.id)(d); waiting.delete(d.id); } };
-    await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('ws-error')); setTimeout(() => rej(new Error('ws-timeout')), 2500); });
-  }
+  // 不用偵錯參數（正式版看到會直接結束）：讀程式自己寫的 shell.log「畫面：階段｜標題」，看現在停在哪個畫面。
+  // 只看這次啟動之後新寫的部分。舊版（1.0.11 以前）不寫這行，就只量視窗出現。
+  const shellLog = path.join(kit, 'shell.log');
+  let logFrom = 0; try { logFrom = fs.statSync(shellLog).size; } catch { /* 還沒有 */ }
   const readPage = async () => {
-    await connect();
-    const r = await cdp('Runtime.evaluate', { expression: `JSON.stringify({t:(document.getElementById('t')||{}).textContent||null,d:((document.getElementById('d')||{}).textContent||'').slice(0,90),href:(location.origin+location.pathname).slice(-40),doc:document.title})`, returnByValue: true });
-    return JSON.parse(r.result.result.value);
+    let text = '';
+    try { const fd = fs.openSync(shellLog, 'r'); const size = fs.fstatSync(fd).size; const buf = Buffer.alloc(Math.max(0, size - logFrom)); fs.readSync(fd, buf, 0, buf.length, logFrom); fs.closeSync(fd); text = buf.toString('utf8'); } catch { return null; }
+    const all = [...text.matchAll(/畫面：([^｜\r\n]*)｜([^\r\n]*)/g)];
+    if (!all.length) return null;
+    const last = all[all.length - 1];
+    return { t: last[2].trim(), d: '', href: last[1].trim(), doc: '' };
   };
 
   const state = { firstResponse: null, left: null, finalTitle: null, killedAt: null, secondClick: null, result: null };
@@ -246,10 +233,9 @@ async function run() {
       lastKey = key; lastKeep = t();
       samples.push({ t: t(), title: page ? page.t : '(沒回應)', detail: page ? page.d : '', href: page ? page.href : '', stage: hasStage, backup: hasBackup, process: rowStatus });
     }
-    if (page && !waitingTitles.has(page.t) && state.left == null) {
+    if (page && !waitingTitles.has(page.t) && !['checking', 'updating', 'starting'].includes(page.href) && state.left == null) {
       state.left = t(); ev(`離開「正在檢查」→「${page.t || page.href}」`);
       if (ps1) screenshot(ps1, path.join(outDir, label + '_left-checking.png'));
-      try { const s = await cdp('Page.captureScreenshot', { format: 'png' }, 8000); fs.writeFileSync(path.join(outDir, label + '_window.png'), Buffer.from(s.result.data, 'base64')); } catch { /* 擷取失敗就算了 */ }
     }
     if ((secondWhen === 'stage' && condSince.stage && t() - condSince.stage > 3000 || secondWhen === 'early' && t() > 1500) && !secondDone) {
       secondDone = true;
@@ -268,11 +254,11 @@ async function run() {
       killTree(child.pid); state.result = 'killed-by-test'; break;
     }
     if (state.left != null && t() - state.left >= linger) { state.result = 'left-checking'; break; }
+    if (msToWindow != null && state.firstResponse == null && t() - msToWindow > 20000) { state.result = 'no-screen-log'; ev('視窗出現 20 秒了，shell.log 還沒有畫面紀錄（舊版不寫），只量視窗'); break; }
   }
   if (!state.result) { state.result = 'timeout'; ev(`逾時（${timeout / 1000} 秒）仍停在檢查畫面`); }
   if (ps1 && state.result !== 'killed-by-test') await screenshot(ps1, path.join(outDir, label + '_final.png'));
   if (!keep && !exited) { killTree(child.pid); ev('量測結束，關掉程式'); }
-  try { ws && ws.close(); } catch { /* */ }
   const result = { label, exe, startedAt: new Date(T0).toISOString(), result: state.result, msToWindowVisible: msToWindow, windowTitle, msToFirstResponse: state.firstResponse, msToLeaveChecking: state.left,
     finalTitle: state.finalTitle, killedAtMs: state.killedAt, secondClick: state.secondClick, exited, events, samples };
   fs.writeFileSync(path.join(outDir, label + '.json'), JSON.stringify(result, null, 2));

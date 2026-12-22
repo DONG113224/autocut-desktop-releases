@@ -4,9 +4,14 @@ $script:E2e = Join-Path $PSScriptRoot 'e2e.cjs'
 $script:Shot = Join-Path $PSScriptRoot 'screenshot.ps1'
 $script:Releases = 'https://github.com/DONG113224/autocut-desktop-releases/releases/download'
 
-function Say([string]$m) {
-  # 公開日誌：網址後面的參數一律遮掉（可能帶一次性通行碼或下載參數）
+# 公開日誌／附件的文字一律先過這個：網址參數遮掉、使用者資料夾換成 ~
+function Mask([string]$m) {
   $m = $m -replace '(https?://[^\s?#]+)[?#]\S*', '$1?…'
+  if ($env:USERPROFILE) { $m = $m.Replace($env:USERPROFILE, '~') }
+  return $m
+}
+function Say([string]$m) {
+  $m = Mask $m
   $l = '[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $m
   Write-Host $l
   if ($script:Out) { Add-Content -Path (Join-Path $script:Out 'scenario.log') -Value $l -Encoding utf8 }
@@ -18,8 +23,23 @@ function Get-AppProcesses {
   Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like "$script:AppDir\*" }
 }
 # 剪片引擎（工具包裡的 Python）有沒有殘留
+# 查詢失敗回 $null（＝無法確認），不能當成「沒有殘留」
 function Get-EngineProcesses {
-  @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*AutoCutKit*app.py*" })
+  try { return ,@(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction Stop | Where-Object { $_.CommandLine -like "*AutoCutKit*app.py*" }) } catch { return $null }
+}
+# shell.log 最後一個「畫面：階段｜標題」
+function Get-LastScreen {
+  $f = Join-Path $script:Kit 'shell.log'
+  if (-not (Test-Path $f)) { return $null }
+  $m = [regex]::Matches((Get-Content $f -Raw -Encoding utf8), '畫面：([^｜\r\n]*)｜([^\r\n]*)')
+  if (-not $m.Count) { return $null }
+  $l = $m[$m.Count - 1]; return [pscustomobject]@{ phase = $l.Groups[1].Value.Trim(); title = $l.Groups[2].Value.Trim() }
+}
+# 等程式離開檢查、停在一個畫面（最多 $sec 秒）
+function Wait-Screen([int]$sec = 60) {
+  $t0 = Get-Date
+  do { $s = Get-LastScreen; if ($s -and $s.phase -notin 'checking', 'updating', 'starting', '') { return $s }; Start-Sleep -Seconds 1 } while (((Get-Date) - $t0).TotalSeconds -lt $sec)
+  return $s
 }
 function Stop-App {
   $p = @(Get-AppProcesses)
@@ -116,6 +136,8 @@ function Install-Version([string]$ver, [string]$file = '', [switch]$KeepRunning)
     $sw.Restart(); $p = Start-Process -FilePath $f -ArgumentList '/S' -Wait -PassThru; $sw.Stop()
     Say ("第 $try 次裝 $ver：結束碼 {0}，花 {1:N1} 秒" -f $p.ExitCode, $sw.Elapsed.TotalSeconds)
   }
+  if ($p.ExitCode -ne 0) { throw "安裝 $ver 試了好幾次都失敗（結束碼 $($p.ExitCode)）" }
+  if ($try -gt 2) { $script:Flaky += "安裝 $ver 第一次失敗、重裝才成功" }
   Start-Sleep -Seconds 5
   $running = @(Get-AppProcesses)
   if ($running.Count) { Say ("安裝完程式自己開起來了（{0} 個行程）：靜默安裝會自動執行；先關掉" -f $running.Count); Stop-App } else { Say '安裝完沒有自動開程式' }
@@ -125,7 +147,8 @@ function Install-Version([string]$ver, [string]$file = '', [switch]$KeepRunning)
 
 function Run-App([string]$exe, [string]$label, [string[]]$extra = @()) {
   Say "▶ 開程式量測：$label"
-  & node $script:E2e run --exe $exe --label $label --out $script:Out --kit $script:Kit --shot $script:Shot @extra 2>&1 | ForEach-Object { Write-Host $_; Add-Content -Path (Join-Path $script:Out 'scenario.log') -Value $_ -Encoding utf8 }
+  & node $script:E2e run --exe $exe --label $label --out $script:Out --kit $script:Kit --shot $script:Shot @extra 2>&1 | ForEach-Object { $line = Mask "$_"; Write-Host $line; Add-Content -Path (Join-Path $script:Out 'scenario.log') -Value $line -Encoding utf8 }
+  if ($LASTEXITCODE) { $script:Fails += "量測工具在 $label 出錯（結束碼 $LASTEXITCODE）" }
   Start-Sleep -Seconds 2
 }
 
@@ -293,8 +316,10 @@ function Test-ShortcutAfterStuck([string]$label) {
   $wins = @($procs | Where-Object { $_.MainWindowTitle } | ForEach-Object { $_.MainWindowTitle })
   & powershell -NoProfile -ExecutionPolicy Bypass -File $script:Shot -Path (Join-Path $script:Out "$label-click-shortcut.png")
   $opens = $wins.Count -gt 0
+  $scr = Wait-Screen 30
+  Say ("點捷徑後程式停在：{0}" -f $(if ($scr) { "$($scr.phase)｜$($scr.title)" } else { '（shell.log 沒有畫面紀錄）' }))
   Say ("點捷徑 25 秒後：程式行程 {0} 個、看得到的視窗 {1}（{2}）" -f $procs.Count, $wins.Count, $(if ($opens) { '有打開' } else { '打不開' }))
-  $r = [pscustomobject]@{ label = $label; processesBefore = $before; processesAfter = $procs.Count; windows = $wins; opens = $opens }
+  $r = [pscustomobject]@{ label = $label; processesBefore = $before; processesAfter = $procs.Count; windows = $wins; opens = $opens; screen = $scr }
   $r | ConvertTo-Json | Set-Content (Join-Path $script:Out "$label-shortcut.json") -Encoding utf8
   return $r
 }

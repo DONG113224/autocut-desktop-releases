@@ -48,6 +48,10 @@ jobs:
           NAME: ${{ matrix.name }}
         run: |
           $want = @($env:ONLY -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+          # 打錯名字＝全部不跑卻綠燈：不認得的名字直接紅燈
+          $known = 'U9','U11','L-old','L-new','U9-r1','U9-r2','U9-r3','U11-r1','U11-r2','U11-r3'
+          $bad = @($want | Where-Object { $_ -notin $known })
+          if ($bad.Count) { throw "不認得的情境：$($bad -join '、')（可以用：$($known -join '、')）" }
           $go = (-not $want.Count) -or ($want -contains $env:GROUP) -or ($want -contains $env:NAME)
           "go=$($go.ToString().ToLower())" | Add-Content $env:GITHUB_OUTPUT
           Write-Host "跑 $($env:NAME)：$go"
@@ -95,7 +99,7 @@ jobs:
           $want = ([regex]::Match($yml, '(?m)^sha512:\s*(\S+)')).Groups[1].Value
           $sha = [Security.Cryptography.SHA512]::Create(); $fs = [IO.File]::OpenRead($exe.FullName)
           try { $got = [Convert]::ToBase64String($sha.ComputeHash($fs)) } finally { $fs.Dispose() }
-          if ($got -ne $want) { throw "新版安裝檔檢查碼不一致" }
+          if ($got -cne $want) { throw "新版安裝檔檢查碼不一致" }
           $ver = ([regex]::Match($yml, '(?m)^version:\s*(\S+)')).Groups[1].Value
           if ("e2e-$ver" -ne $env:TAG -or $exe.Name -ne "autocut-setup-$ver.exe") { throw "草稿裡的版本（$ver）跟標籤 $env:TAG 對不上" }
           Write-Host ("新版安裝檔 {0}（{1:N1} MB），檢查碼和 latest.yml 一致" -f $exe.Name, ($exe.Length / 1MB))
@@ -108,10 +112,10 @@ jobs:
         if: steps.pick.outputs.go == 'true'
         shell: pwsh
         run: ./e2e/run-public.ps1 -Kind ${{ matrix.kind }} -From '${{ matrix.from }}' -Label '${{ matrix.name }}'
-      - name: 上傳結果（程式視窗截圖、紀錄）
+      - name: 上傳結果（只上傳允許公開的：結果、程式視窗截圖、遮過的紀錄）
         if: always() && steps.pick.outputs.go == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: e2e-${{ matrix.name }}
-          path: ${{ runner.temp }}\e2e-out\${{ matrix.name }}
+          path: ${{ runner.temp }}\e2e-public\${{ matrix.name }}
           if-no-files-found: warn
